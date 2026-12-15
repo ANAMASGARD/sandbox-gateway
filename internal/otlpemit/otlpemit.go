@@ -1,6 +1,7 @@
 // Package otlpemit is stage 4 (gap 6): transaction records leave the node as
 // OTLP log records, the transport the sandbox pipeline already ingests.
-// Records are batched and POSTed as protobuf to <endpoint>/v1/logs.
+// Records are batched and POSTed as protobuf to <endpoint>/v1/logs, or handed
+// to a build's own Sender.
 //
 // Event family: R-L7-GW (new; the backend would need to accept it). Identity
 // attributes reuse the sandbox event schema's keys where the gateway has them;
@@ -10,7 +11,11 @@ package otlpemit
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -21,17 +26,30 @@ import (
 
 	"github.com/kubescape/sandbox-gateway/internal/record"
 	resv1 "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 // EventFamily is the event name and family of gateway records.
 const EventFamily = "R-L7-GW"
 
+// Sender uploads one OTLP logs request.
+type Sender func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error
+
+// flushTimeout bounds one whole flush, however many requests it takes.
+const flushTimeout = 5 * time.Second
+
+// maxRecordsPerRequest caps the records in one request.
+const maxRecordsPerRequest = 1000
+
+// maxRequestBytes is a gRPC collector's default limit on one encoded request.
+const maxRequestBytes = 4 << 20
+
 // Exporter batches records and sends them.
 type Exporter struct {
-	endpoint string
+	send     Sender
+	timeout  time.Duration
 	resource []*commonv1.KeyValue
-	client   *http.Client
 	mu       sync.Mutex
 	batch    []*logsv1.LogRecord
 	Sent     int
@@ -42,13 +60,44 @@ type Exporter struct {
 // accountID is the tenant, sent as the "account" resource attribute, which
 // the backend's ingester keys records on (SUB-9954).
 func New(endpoint, nodeName, accountID string) *Exporter {
+	return NewWithSender(httpSender(endpoint), nodeName, accountID)
+}
+
+// NewWithSender returns an exporter that uploads through send.
+func NewWithSender(send Sender, nodeName, accountID string) *Exporter {
 	return &Exporter{
-		endpoint: endpoint,
-		client:   &http.Client{Timeout: 5 * time.Second},
+		send:    send,
+		timeout: flushTimeout,
 		resource: []*commonv1.KeyValue{
 			kv("service.name", "sandbox-egress-gateway"), kv("schema_version", "0.1"),
 			kv("k8s.node.name", nodeName), kv("account", accountID),
 		},
+	}
+}
+
+// httpSender POSTs each request as protobuf to <endpoint>/v1/logs.
+func httpSender(endpoint string) Sender {
+	client := &http.Client{}
+	return func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error {
+		b, err := proto.Marshal(req)
+		if err != nil {
+			return err
+		}
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/v1/logs", bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		hreq.Header.Set("Content-Type", "application/x-protobuf")
+		resp, err := client.Do(hreq)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode/100 != 2 {
+			return fmt.Errorf("otlp: status %d", resp.StatusCode)
+		}
+		return nil
 	}
 }
 
@@ -67,7 +116,9 @@ func (e *Exporter) Add(at time.Time, attrs map[string]any) {
 	e.mu.Unlock()
 }
 
-// Flush sends what is queued.
+// Flush sends what is queued, in requests under the count and size limits.
+// A failed request or an oversized record counts only its own records failed;
+// records not sent before the flush deadline count failed.
 func (e *Exporter) Flush() error {
 	e.mu.Lock()
 	batch := e.batch
@@ -76,29 +127,62 @@ func (e *Exporter) Flush() error {
 	if len(batch) == 0 {
 		return nil
 	}
-	req := &collogs.ExportLogsServiceRequest{ResourceLogs: []*logsv1.ResourceLogs{{
-		Resource:  &resv1.Resource{Attributes: e.resource},
-		ScopeLogs: []*logsv1.ScopeLogs{{Scope: &commonv1.InstrumentationScope{Name: record.Family}, LogRecords: batch}},
-	}}}
-	b, err := proto.Marshal(req)
-	if err != nil {
-		return err
-	}
-	resp, err := e.client.Post(e.endpoint+"/v1/logs", "application/x-protobuf", bytes.NewReader(b))
-	if err == nil {
-		resp.Body.Close()
-		if resp.StatusCode/100 != 2 {
-			err = fmt.Errorf("otlp: status %d", resp.StatusCode)
+	// Budget for the records: the limit less the empty request, and the room
+	// the two enclosing length prefixes take as they grow.
+	budget := maxRequestBytes - proto.Size(e.request(nil)) - 2*binary.MaxVarintLen32
+	var errs []error
+	sent, failed := 0, 0
+	ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
+	defer cancel()
+	expired := 0
+	send := func(recs []*logsv1.LogRecord) {
+		if ctx.Err() != nil {
+			expired += len(recs)
+			failed += len(recs)
+			return
 		}
+		if err := e.send(ctx, e.request(recs)); err != nil {
+			errs = append(errs, err)
+			failed += len(recs)
+			return
+		}
+		sent += len(recs)
+	}
+	var chunk []*logsv1.LogRecord
+	size := 0
+	for _, r := range batch {
+		n := proto.Size(r)
+		n += 1 + protowire.SizeVarint(uint64(n)) // field tag and length prefix
+		if n > budget {
+			errs = append(errs, fmt.Errorf("otlp: dropped a %d-byte record over the %d-byte request limit", n, maxRequestBytes))
+			failed++
+			continue
+		}
+		if len(chunk) == maxRecordsPerRequest || size+n > budget {
+			send(chunk)
+			chunk, size = nil, 0
+		}
+		chunk = append(chunk, r)
+		size += n
+	}
+	if len(chunk) > 0 {
+		send(chunk)
+	}
+	if expired > 0 {
+		errs = append(errs, fmt.Errorf("otlp: flush deadline passed, %d records not sent", expired))
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err != nil {
-		e.Failed += len(batch)
-		return err
-	}
-	e.Sent += len(batch)
-	return nil
+	e.Sent += sent
+	e.Failed += failed
+	return errors.Join(errs...)
+}
+
+func (e *Exporter) request(recs []*logsv1.LogRecord) *collogs.ExportLogsServiceRequest {
+	return &collogs.ExportLogsServiceRequest{ResourceLogs: []*logsv1.ResourceLogs{{
+		Resource:  &resv1.Resource{Attributes: e.resource},
+		ScopeLogs: []*logsv1.ScopeLogs{{Scope: &commonv1.InstrumentationScope{Name: record.Family}, LogRecords: recs}},
+	}}}
 }
 
 // Run flushes every interval until stop is closed.
@@ -108,7 +192,9 @@ func (e *Exporter) Run(interval time.Duration, stop <-chan struct{}, onErr func(
 	for {
 		select {
 		case <-stop:
-			_ = e.Flush()
+			if err := e.Flush(); err != nil && onErr != nil {
+				onErr(err)
+			}
 			return
 		case <-t.C:
 			if err := e.Flush(); err != nil && onErr != nil {
