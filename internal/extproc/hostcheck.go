@@ -142,8 +142,8 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 		}
 		return host == "" || !c.noSNINamedHost
 	}
-	if sni != "" {
-		return host != hostOnly(sni)
+	if sni != "" && host != hostOnly(sni) {
+		return true
 	}
 	if destination == "" {
 		return false
@@ -153,12 +153,19 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 		return true
 	}
 	want := dst.Addr().Unmap()
+	// The upstream certificate check ties the SNI to a public destination; a private one must resolve to it as well.
+	if sni != "" && !privateAddr(want) {
+		return false
+	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Unmap() != want
 	}
 	if host == "" {
 		return true
 	}
+	// One deadline for every lookup below, so a two-try name stays within the header budget.
+	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
 	if !privateAddr(want) {
 		return !c.resolvesTo(ctx, host, want)
 	}
