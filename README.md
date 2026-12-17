@@ -6,7 +6,7 @@ This repo holds the gateway's node controller, its processor and the Envoy confi
 
 ## Status
 
-Early. The code was seeded from an audit-only proof of concept and has not been released. Flag names, socket paths and the plugin interface will change.
+Early. The code was seeded from an audit-only proof of concept. Flag names, socket paths and the plugin interface will change.
 
 Envoy 1.40 is the minimum version. CI runs 1.40.2.
 
@@ -57,6 +57,14 @@ docker build -f build/Dockerfile.node-controller -t sandbox-gateway-node-control
 ```bash
 docker build -f build/Dockerfile.processor -t sandbox-gateway-processor .
 ```
+
+```bash
+docker build -f build/Dockerfile.drainctl -t sandbox-gateway-drainctl .
+```
+
+## Releases
+
+Pushing a `vX.Y.Z` tag on a `main` commit runs `.github/workflows/release.yaml`. It refuses a tag on a commit that is not on `main`, runs the unit tests, then builds `sandbox-gateway-node-controller`, `-processor`, `-drainctl` and `-envoy` for linux/amd64 and linux/arm64, pushes them to `quay.io/kubescape` with the tag, signs them with cosign and creates the GitHub release. To publish an existing tag again, run the workflow by hand on that tag (`gh workflow run release.yaml --ref vX.Y.Z`); a run on a branch fails.
 
 The Rust modules build, test and fuzz in Docker; [docs/features/envoy-modules.md](docs/features/envoy-modules.md) has the commands.
 
