@@ -64,7 +64,7 @@ docker build -f build/Dockerfile.drainctl -t sandbox-gateway-drainctl .
 
 ## Releases
 
-Pushing a `vX.Y.Z` tag on `main` runs `.github/workflows/release.yaml`. It runs the unit tests, then builds `sandbox-gateway-node-controller`, `-processor`, `-drainctl` and `-envoy` for linux/amd64 and linux/arm64, pushes them to `quay.io/kubescape` with the tag, signs them with cosign and creates the GitHub release. To publish an existing tag again, run the workflow by hand with that tag.
+Pushing a `vX.Y.Z` tag on a `main` commit runs `.github/workflows/release.yaml`. It refuses a tag on a commit that is not on `main`, runs the unit tests, then builds `sandbox-gateway-node-controller`, `-processor`, `-drainctl` and `-envoy` for linux/amd64 and linux/arm64, pushes them to `quay.io/kubescape` with the tag, signs them with cosign and creates the GitHub release. To publish an existing tag again, run the workflow by hand on that tag (`gh workflow run release.yaml --ref vX.Y.Z`); a run on a branch fails.
 
 The Rust modules build, test and fuzz in Docker; [docs/features/envoy-modules.md](docs/features/envoy-modules.md) has the commands.
 
