@@ -29,10 +29,15 @@ jobs:
       security-events: write
     # Called directly, not through incluster-comp-pr-created.yaml: that wrapper sets its
     # own job permissions without contents: read, which the checkout step needs here.
-    uses: kubescape/workflows/.github/workflows/go-basic-tests.yaml@30daba1a0d0c401f161f60ab16daa75325291601 # v1.0.208
+    uses: kubescape/workflows/.github/workflows/go-basic-tests.yaml@8796c93118e679efa454b84960474df1c36fa18b # kubescape/workflows#119
     with:
       CGO_ENABLED: 0
       GO_VERSION: "1.27.4"
+      # Fork and Dependabot PRs normally have no Actions secrets.
+      REQUIRE_GITGUARDIAN_SCAN: >-
+        ${{ github.event_name == 'push' ||
+            (github.event.pull_request.head.repo.full_name == github.repository &&
+             github.actor != 'dependabot[bot]') }}
     # Only the two secrets the workflow declares, not everything the repo can see.
     secrets:
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
