@@ -22,6 +22,10 @@ type Certs struct {
 	// RootFingerprint is the SHA-256, in hex, of the root the node's
 	// intermediate chains to.
 	RootFingerprint string `json:"rootFingerprint"`
+	// StartedAt is when this pod took its blue/green color; node-agent hands the redirect to the newer pod.
+	StartedAt *time.Time `json:"startedAt,omitempty"`
+	// PodUID is this pod's UID: node-agent moves the redirect here only once this pod's outbound limit is attached.
+	PodUID string `json:"podUID,omitempty"`
 }
 
 // Handler serves the socket's routes.

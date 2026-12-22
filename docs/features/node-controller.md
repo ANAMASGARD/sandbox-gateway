@@ -197,7 +197,7 @@ node-agent probes the gateway to decide whether to keep redirecting. `internal/x
 |---|---|---|
 | `GET /healthz/envoy` | Envoy itself | `200 ok` |
 | `GET /healthz/processor` | the processor, on `/run/kubescape-sandbox/processor-health.sock` | 503 until its policy informers have synced, then 200 with `evaluator`, `degradedDecisions`, `stuckEvaluatorCalls` |
-| `GET /healthz/certs` | the node controller, on `gateway.sock` | `200 {"canDecrypt": true, "decryptValidUntil": "<RFC 3339>", "rootFingerprint": "<sha256, hex>"}` |
+| `GET /healthz/certs` | the node controller, on `gateway.sock` | `200 {"canDecrypt": true, "decryptValidUntil": "<RFC 3339>", "rootFingerprint": "<sha256, hex>", "startedAt": "<RFC 3339>", "podUID": "<uid>"}` |
 
 Any other path is a 404. A process that is down gives a 503 on its own path only. The two routed paths time out at 300 ms, under the probe's own 400 ms.
 
@@ -208,6 +208,19 @@ The listener takes connections from this node only. Its matcher lists the addres
 Both listeners arrive in one ADS response. An Envoy that starts while the node controller is down opens neither: the probe gets a refused connection, not a healthy answer with no redirect listener behind it.
 
 The listener sets `bypass_overload_manager`, so overload never fails a probe and node-agent keeps the redirect (see "Overload").
+
+## Blue/green upgrade
+
+A gateway upgrade moves traffic from the old pod to the new one with no window. A node has two port pairs: A (`-listener-port`, `-health-port`, 18443 and 18444 in the chart) and B (18445 and 18446). The pods share nothing else: their unix sockets are in a pod-private directory, and only node-agent's `lookup.sock` and `active-port` come from the node.
+
+1. An init container runs `drainctl color` once per pod. It reads `/run/kubescape-sandbox/active-port`, the listener port node-agent redirects to, takes the other pair (A when there is no file) and writes it with the time and the pod's UID (`$POD_UID`) to the pod's `ports.json`. A file already there is kept, so a container restart keeps the pod's ports.
+2. The node controller reads `-ports-file`: it builds both listeners on that pair, and `/healthz/certs` reports `startedAt` and `podUID`. Without a ports file (the shared-port pod) it still reports `podUID` from `$POD_UID`, so node-agent can find the pod it returns the redirect to when the handoff is turned off.
+3. node-agent probes the health port of both pairs. When the pair it does not redirect to has been healthy for its healthy period, its `startedAt` is newer (or the active pair is down), and node-agent has attached the outbound limit to the pod with that `podUID`, it writes the new port into its redirect map and then `active-port`. New connections go to the new pod; open ones stay on the old one, whose `SO_ORIGINAL_DST` lookups node-agent keeps answering while it drains.
+4. The readiness probe, `drainctl ready -ports ports.json`, passes only once this pod's Envoy has its listeners and `active-port` names this pod's listener. A pod that took its pair beside a pod node-agent redirected to (`activeAtClaim` in `ports.json`) also waits while `active-port` is missing; only a pod that found no file at all (the first install) is ready without one. The DaemonSet (`maxSurge: 1`, `maxUnavailable: 0`) stops the old pod only then. Its preStop runs `drainctl drain`: Envoy stops accepting and serves its open streams until the drain time, then exits. Longer streams are cut.
+
+Turning the handoff on or off is itself an upgrade. **On:** a node-agent that already runs with the handoff has written `active-port`, so the new pod takes the other pair. If the gateway rolls before node-agent has written the file, the new pod takes pair A beside the old one: that first rollout is the shared-port upgrade (both on 18443, with node-agent's `tcp_migrate_req`), and the next one is a handoff. **Off:** a pod without a ports file runs `drainctl ready -active <file> -listener-port <port>` and is not Ready while `active-port` names another port. So when the redirect is still on 18445, the old pod keeps serving until node-agent, started with the handoff off, moves the redirect back to 18443 once the new pod is healthy and limited. With no `active-port` file, the pod is Ready.
+
+If node-agent is down, nothing flips: the new pod stays unready, the old one keeps serving, and the rollout waits on that node. No host sysctl is needed (the shared-port spike needed `tcp_migrate_req`, see `docs/spikes/2026-11-30-rollout-drain.md`).
 
 ## Overload
 
@@ -372,6 +385,7 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-dev-self-signed` | off | the stand-in intermediate, for test stacks |
 | `-intermediate-ttl`, `-ca-cert`, `-ca-key`, `-gen-ca` | 24h | the stand-in intermediate; only with `-dev-self-signed` |
 | `-listener-port`, `-health-port` | 18443, 18444 | the redirect and health listeners |
+| `-ports-file` | empty | the pod's pair from `drainctl color`; overrides the two above and reports `startedAt` and `podUID` (see "Blue/green upgrade") |
 | `-listener-filter-timeout` | 1s | wait for a client's first bytes before L4 |
 | `-listener-filter` | `stock` | protocol detection: `stock` (Envoy's inspectors) or `module` (the `sniff` filter; needs the gateway's Envoy image) |
 | `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS and no-SNI chains |
