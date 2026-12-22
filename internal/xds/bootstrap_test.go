@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -196,18 +197,19 @@ func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap
 			t.Fatal(err)
 		}
 	}
-	stub, launch := filepath.Join(dir, "envoy"), filepath.Join(dir, "envoy-netns-launch")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755); err != nil {
+	// Stands in for Envoy: prints the shim's variables, then its arguments.
+	stub, shim := filepath.Join(dir, "envoy"), filepath.Join(dir, "libnetns_shim.so")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"[${LD_PRELOAD:-}|${NETNS_SHIM_CONNECTOR:-}|${NETNS_SHIM_PREFIX:-}]\" \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Stands in for the launcher: prints "launch" and its arguments.
-	if err := os.WriteFile(launch, []byte("#!/bin/sh\necho launch \"$@\"\n"), 0o755); err != nil {
+	if err := os.WriteFile(shim, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rendered := filepath.Join(dir, "envoy.yaml")
 	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
-	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_LAUNCH=" + launch,
-		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered}, env...)
+	// The connector and shim checks pass at once unless env sets others.
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_SHIM=" + shim,
+		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered, "NETNS_CONNECTOR_CHECK=true", "NETNS_SHIM_CHECK=true"}, env...)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, "", err
@@ -238,23 +240,27 @@ func TestRunEnvoySetsTheHeapFromTheMemoryLimit(t *testing.T) {
 		if err != nil || heap != tt.want {
 			t.Errorf("%s: heap %d, err %v; want %d", tt.name, heap, err, tt.want)
 		}
-		if !strings.HasPrefix(args, "-c ") || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
+		if !strings.HasPrefix(args, "[||] -c ") || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
 			t.Errorf("%s: envoy got %q", tt.name, args)
 		}
 	}
 }
 
-func TestRunEnvoyRaisesSysAdminOnlyForNetns(t *testing.T) {
+func TestRunEnvoyLoadsTheShimOnlyForNetns(t *testing.T) {
+	const defaults = "|/run/kubescape-sandbox-connector/connector.sock|/run/kubescape-sandbox/netns] -c "
 	for _, tt := range []struct {
 		env  []string
 		want string
 	}{
-		{nil, "-c "},
-		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=false"}, "-c "},
-		// The launcher is the last step, and gets only Envoy's arguments.
-		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=true"}, "launch -- -c "},
+		{nil, "[||] -c "},
+		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=false", "NETNS_SHIM_CONNECTOR=/x.sock"}, "[|/x.sock|] -c "},
+		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=true"}, "SHIM" + defaults},
+		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_SHIM_CONNECTOR=/c/s.sock", "NETNS_SHIM_PREFIX=/p"}, "SHIM|/c/s.sock|/p] -c "},
 	} {
 		_, args, err := runEnvoy(t, "memory.max", "1000000000", tt.env...)
+		if i := strings.Index(args, "libnetns_shim.so"); i > 0 && strings.HasPrefix(args, "[/") {
+			args = "SHIM" + args[i+len("libnetns_shim.so"):]
+		}
 		if err != nil || !strings.HasPrefix(args, tt.want) || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
 			t.Errorf("%v: got %q, err %v; want it to start %q", tt.env, args, err, tt.want)
 		}
@@ -262,11 +268,60 @@ func TestRunEnvoyRaisesSysAdminOnlyForNetns(t *testing.T) {
 	if _, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=yes"); err == nil {
 		t.Error("SANDBOX_GATEWAY_NETNS_UPSTREAM=yes was accepted")
 	}
-	// Refusals come before the launcher: it never starts on a bad heap limit.
-	_, _, err := runEnvoy(t, "memory.max", "max", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true")
 	var exit *exec.ExitError
+	// Without the shim Envoy would open the virtual paths itself and fail every connection: refuse to start.
+	_, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "ENVOY_NETNS_SHIM=/nonexistent.so")
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "needs the shim") {
+		t.Errorf("missing shim: got %v", err)
+	}
+	_, _, err = runEnvoy(t, "memory.max", "max", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true")
 	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "no container memory limit") {
-		t.Errorf("no limit with the launcher: got %v", err)
+		t.Errorf("no limit with netns upstream: got %v", err)
+	}
+}
+
+// TestRunEnvoyWaitsForTheConnector: with netns upstream, Envoy starts only once the connector check
+// passes, asked about the connector's socket; without netns upstream nothing is checked.
+func TestRunEnvoyWaitsForTheConnector(t *testing.T) {
+	dir := t.TempDir()
+	check := filepath.Join(dir, "check")
+	// Fails on the first call, passes on the second; records its argument.
+	script := "#!/bin/sh\nn=$(cat " + dir + "/n 2>/dev/null || echo 0)\nn=$((n + 1))\necho $n >" + dir + "/n\necho \"$1\" >" + dir + "/arg\n" +
+		"[ $n -ge 2 ] || { echo not yet >&2; exit 1; }\n"
+	if err := os.WriteFile(check, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var exit *exec.ExitError
+	_, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_CONNECTOR_CHECK="+check, "ENVOY_BIN=/nonexistent")
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "waiting for node-agent's netns connector: not yet") ||
+		!regexp.MustCompile(`the netns connector serves \(waited [12]s\)`).Match(exit.Stderr) {
+		t.Errorf("got %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "arg")); strings.TrimSpace(string(b)) != "/run/kubescape-sandbox-connector/connector.sock" {
+		t.Errorf("checked %q", b)
+	}
+	_ = os.Remove(filepath.Join(dir, "n"))
+	if _, args, err := runEnvoy(t, "memory.max", "1000000000", "NETNS_CONNECTOR_CHECK=/nonexistent"); err != nil || !strings.HasPrefix(args, "[||] -c ") {
+		t.Errorf("without netns upstream: %q, %v", args, err)
+	}
+}
+
+// TestRunEnvoyChecksTheShimLoads: the shim check runs with "-shim" under LD_PRELOAD of the shim, and
+// Envoy does not start when it fails (glibc ignores a preload it cannot load).
+func TestRunEnvoyChecksTheShimLoads(t *testing.T) {
+	dir := t.TempDir()
+	check := filepath.Join(dir, "shimcheck")
+	script := "#!/bin/sh\ncase \"$LD_PRELOAD\" in */libnetns_shim.so) ;; *) echo \"preload $LD_PRELOAD\" >&2; exit 1;; esac\n[ \"$1\" = -shim ] || exit 1\n"
+	if err := os.WriteFile(check, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, args, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_SHIM_CHECK="+check); err != nil || !strings.HasPrefix(args, "[/") {
+		t.Errorf("shim check passing: %q, %v", args, err)
+	}
+	var exit *exec.ExitError
+	_, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_SHIM_CHECK=false")
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "does not load") {
+		t.Errorf("shim check failing: got %v", err)
 	}
 }
 
